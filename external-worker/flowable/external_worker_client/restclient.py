@@ -4,7 +4,7 @@ import requests
 from requests import Session
 from requests.auth import AuthBase
 
-from flowable.external_worker_client import response_converter
+from flowable.external_worker_client import response_converter  # noqa: F401  (submodule, not a name)
 from flowable.external_worker_client.engine_rest_variable import EngineRestVariable
 from flowable.external_worker_client.external_worker_acquire_job_response import ExternalWorkerAcquireJobResponse
 from flowable.external_worker_client.external_worker_job_response import ExternalWorkerJobResponse
