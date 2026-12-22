@@ -1,5 +1,5 @@
 from flowable.external_worker_client.client import ExternalWorkerClient
-from flowable.external_worker_client.consumer import CallbackHandlerType, SubscriptionParams
+from flowable.external_worker_client.consumer import CallbackHandlerType, ErrorHandlerType, SubscriptionParams
 from flowable.external_worker_client.engine_rest_variable import EngineRestVariable
 from flowable.external_worker_client.external_worker_acquire_job_response import ExternalWorkerAcquireJobResponse
 from flowable.external_worker_client.flowable_rest_exception import FlowableRestException
@@ -17,6 +17,7 @@ from flowable.external_worker_client.worker_result_builder import WorkerResultBu
 __all__ = [
     "CallbackHandlerType",
     "EngineRestVariable",
+    "ErrorHandlerType",
     "ExternalWorkerAcquireJobResponse",
     "ExternalWorkerClient",
     "ExternalWorkerSubscription",

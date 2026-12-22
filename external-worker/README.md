@@ -65,3 +65,132 @@ def my_callback(job, worker_result_builder):
 
 subscription = client.subscribe('myTopic', my_callback)
 ```
+
+## Concurrency
+
+By default a subscription runs a single consumer, processing one job at a time.
+Pass `concurrency` to run more:
+
+```python
+subscription = client.subscribe('myTopic', my_callback, concurrency=4)
+```
+
+Each consumer polls and locks its own jobs, so no coordination between them is
+needed: the engine's acquire-and-lock is what keeps two consumers from getting the
+same job. That is also how you scale across several worker processes or machines.
+
+Jobs within one acquired batch are processed one after another by the consumer that
+acquired them, so raise `concurrency` rather than `number_of_tasks` to work on more
+jobs at once. `number_of_tasks` only controls how many jobs are fetched per round
+trip.
+
+Consumers are threads, which gives real parallelism for callbacks that wait on
+something — a REST call, a database, a subprocess — because waiting releases the
+GIL. A callback that is busy computing in Python will not speed up; use separate
+worker processes for that.
+
+**Your callback is called from several threads at once.** Keep its state inside the
+call, or guard anything shared.
+
+### Polling
+
+`wait_period_seconds` applies **only** when an acquire returned no jobs. While jobs
+keep coming back, consumers poll again straight away, so a backlog is worked
+through at full speed.
+
+Note that a job's lock starts when its batch is acquired, not when the consumer
+reaches it. Keep `number_of_tasks` × your slowest callback comfortably below
+`lock_duration`, or the last jobs of a batch can have their lock expire and be
+handed to another worker while you are still working on them.
+
+## Stopping
+
+```python
+subscription.unsubscribe(timeout=30)   # ask to stop, then wait
+subscription.stop()                    # ask to stop, return immediately
+subscription.is_running()              # whether any consumer is still running
+```
+
+`unsubscribe` returns whether every consumer stopped. A `False` means at least one
+is still running and may still be posting a result, so shutting the process down at
+that point would cut it off. Without a timeout it waits however long it takes.
+
+`timeout` is the budget for the whole subscription rather than for each consumer.
+Consumers stop between jobs, not part-way through one, so results are reported
+rather than abandoned. Any jobs left unprocessed in an acquired batch stay locked
+until `lock_duration` expires, after which the engine hands them to another worker.
+
+An HTTP request already in flight is not cancelled, so a consumer waiting on an
+unresponsive engine only returns once the request times out. That timeout defaults
+to 30 seconds and can be changed with `ExternalWorkerClient(..., timeout=...)`.
+Allow for it when choosing an `unsubscribe` timeout.
+
+## Error Reporting
+
+A subscription keeps running when it cannot acquire jobs or cannot report a
+result. Pass `on_error` to find out when that happens:
+
+```python
+from flowable.external_worker_client import ExternalWorkerClient, FlowableRestException
+
+def on_error(subscription, error, job):
+    print('worker problem:', error)
+    if isinstance(error, FlowableRestException) and error.status_code == 401:
+        # Not going to clear on its own. Use stop(), not unsubscribe(): this runs
+        # on a consumer thread, and joining the thread you are on is an error.
+        subscription.stop()
+
+subscription = client.subscribe('myTopic', my_callback, on_error=on_error)
+```
+
+`job` is `None` when the failure was not tied to one job, such as a failed acquire.
+`FlowableRestException` carries `status_code` and `content` so a handler can tell
+one failure from another.
+
+A result the engine did not accept is the one worth watching, and what you can
+safely do about it depends on how the attempt failed:
+
+- **`FlowableRestException` with a 4xx `status_code`** — the engine declined the
+  result rather than failing on it, so it was definitely not applied. The job stays
+  locked until `lock_duration` expires and is then handed to another worker, which
+  will do the work a second time. `job.id` is there so you can record it.
+- **`FlowableRestException` with a 5xx `status_code`** — the engine failed, which it
+  may have done *after* applying the result. The outcome is unknown.
+- **Any other exception**, such as a connection error or a timeout — the request did
+  not complete, so the result may have been applied with only the response lost. The
+  outcome is unknown.
+
+In the last two cases, check the job's state before compensating. Treating them as
+refusals risks acting a second time on work that in fact succeeded.
+
+Without `on_error` these problems are printed to stderr. A callback that raises is
+caught, so it cannot stop the consumer. The subscription does not retry a result
+the engine refused; it reports it and moves on.
+
+## Tests
+
+The suite runs from recorded cassettes and a fake engine, so neither needs a
+Flowable instance:
+
+```
+python -m pytest tests -q
+```
+
+Cassettes replay only: a request missing from one fails the test rather than
+quietly reaching a real engine. Set `VCR_RECORD` to record, for example
+`VCR_RECORD=all` to re-record every interaction.
+
+`tests/test_live.py` runs against a real engine instead, and is skipped unless
+`FLOWABLE_LIVE` is set. It needs the `externalWorkerDemo` and `rpaframeworkDemo`
+processes deployed:
+
+```
+FLOWABLE_LIVE=1 FLOWABLE_URL=http://localhost:8090 python -m pytest tests/test_live.py -v -s
+```
+
+It covers what a fake engine cannot: that acquire-and-lock really does keep
+consumers off each other's jobs, and that work happens in parallel. With twelve
+jobs, `concurrency=4` and a one second callback it finishes in about three and a
+half seconds rather than twelve, with four callbacks running at once. The polling
+interval is deliberately set to 30 seconds there, so finishing quickly is itself
+proof that consumers poll again straight away while jobs remain.
