@@ -61,3 +61,29 @@ For the authentication there are two possibilities:
 
 1. Providing a bearer token with the `--flowable-token <token>` attribute.
 2. Providing basic authentication with `--flowable-username <username>` and `--flowable-password <password>`
+
+## Running Several Robots At Once
+
+By default the client processes one job at a time. The underlying
+[external worker client](https://pypi.org/project/flowable.external-worker-client/)
+accepts a `concurrency` argument, which this client passes straight through to
+`subscribe`:
+
+```python
+subscription = client.subscribe(topic, job_handler.handle_task, concurrency=4)
+```
+
+Each job already runs in its own process — the handlers shell out through
+`subprocess` — so running several at once is safe: there is no shared interpreter
+state, output is captured per job, and each job writes to its own `output/`
+directory. Waiting on a subprocess also releases the GIL, so threads give real
+parallelism here.
+
+The limit is machine resources rather than the client. `concurrency=4` means **four
+robot processes running at the same time**, each with the memory and CPU of a full
+robot run, and some robots drive a browser or a desktop session that cannot be
+shared. Start low and raise it while watching the machine.
+
+If a robot run can take longer than the job's lock, raise `lock_duration` to match,
+otherwise the engine will hand the job to another worker while the robot is still
+running.
