@@ -385,6 +385,47 @@ class ResultFailureTest(unittest.TestCase):
         self.assertIsInstance(error, AttributeError)
         self.assertEqual(1, len(engine.accepted('fail')))
 
+    def test_an_on_error_callback_that_sends_does_not_hide_a_pre_send_failure(self):
+        """on_error runs between the failure and the decision about it.
+
+        A callback holding this consumer's session - customize_session hands it
+        out - can send something of its own. If that moved the count the
+        decision reads, a result that never left would look like one that had,
+        and the job would go back to the engine with its retries untouched.
+        """
+        sessions = []
+
+        with FakeEngine() as engine:
+            engine.queue_jobs('JOB-1')
+            client = ExternalWorkerClient(
+                engine.url, worker_id='test-worker',
+                customize_session=lambda s: sessions.append(s))
+
+            errors = []
+
+            def on_error(sub, error, job):
+                errors.append(error)
+                # Something of the callback's own, on the consumer's session.
+                try:
+                    sessions[0].post(engine.url + '/external-job-api/acquire/jobs', json={})
+                except Exception:
+                    pass
+
+            def handler(job, builder):
+                return builder.success().variable_json('bad', {1, 2, 3})  # will not serialise
+
+            subscription = client.subscribe(
+                't', handler, wait_period_seconds=0.05, on_error=on_error)
+            try:
+                self.assertTrue(wait_until(lambda: len(errors) >= 1))
+                self.assertTrue(wait_until(
+                    lambda: len(engine.accepted('fail')) >= 1, timeout=5))
+            finally:
+                subscription.unsubscribe(5)
+
+            self.assertEqual(1, len(engine.accepted('fail')),
+                             'the result never left, so the job still had to be failed')
+
     def test_a_response_hook_raising_after_completion_does_not_fail_the_job(self):
         """customize_session can add a response hook, which runs after the post.
 

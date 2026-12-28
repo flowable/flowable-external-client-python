@@ -128,8 +128,12 @@ class Consumer(object):
             else:
                 self._rest_client.complete_job(job.id)
         except Exception as e:
+            # Read the count before reporting: on_error runs arbitrary caller
+            # code, and anything it sends on this client would otherwise look
+            # like the result having gone out.
+            sent_after = self._rest_client.requests_sent
             self._report(e, job)
-            if _result_was_not_applied(e, sent_before, self._rest_client.requests_sent):
+            if _result_was_not_applied(e, sent_before, sent_after):
                 # The job is still ours and the result will fail the same way
                 # every time, so fail it rather than letting the lock expire and
                 # the same job come back for ever without ever using a retry.
