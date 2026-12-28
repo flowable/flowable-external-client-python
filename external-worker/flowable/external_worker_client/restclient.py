@@ -30,10 +30,21 @@ class SessionWithTimeout(Session):
     def __init__(self, timeout: float = DEFAULT_TIMEOUT_SECONDS) -> None:
         super().__init__()
         self.timeout = timeout
+        # Counts requests that reached the point of being sent. Everything that
+        # can go wrong before that - a body that will not serialise, say - leaves
+        # it untouched, which is the only reliable way to tell a request that
+        # never left from one that may have been acted on. The exception type
+        # cannot: a response hook raising TypeError after a job was completed
+        # looks exactly like a body that could not be built.
+        self.requests_sent = 0
 
     def request(self, method, url, **kwargs):
         kwargs.setdefault('timeout', self.timeout)
         return super().request(method, url, **kwargs)
+
+    def send(self, request, **kwargs):
+        self.requests_sent += 1
+        return super().send(request, **kwargs)
 
 
 class FlowableExternalWorkerRestClient(object):
@@ -59,6 +70,15 @@ class FlowableExternalWorkerRestClient(object):
             self.request_session.auth = auth
         if customize_session is not None:
             customize_session(self.request_session)
+
+    @property
+    def requests_sent(self):
+        """How many requests this client has sent, or None if it cannot tell.
+
+        None when the session is not one of ours, in which case a caller has to
+        assume a request may have gone out.
+        """
+        return getattr(self.request_session, 'requests_sent', None)
 
     def list_jobs(self) -> ListResult[ExternalWorkerJobResponse]:
         r = self.request_session.get(self.flowable_host + JOB_API + '/jobs')

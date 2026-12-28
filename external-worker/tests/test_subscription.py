@@ -385,6 +385,39 @@ class ResultFailureTest(unittest.TestCase):
         self.assertIsInstance(error, AttributeError)
         self.assertEqual(1, len(engine.accepted('fail')))
 
+    def test_a_response_hook_raising_after_completion_does_not_fail_the_job(self):
+        """customize_session can add a response hook, which runs after the post.
+
+        If it raises, the exception looks exactly like one from a body that
+        could not be built - same types, opposite meaning - so the job must be
+        classified on whether a request went out, not on what was raised.
+        """
+        def blow_up(response, *args, **kwargs):
+            # Only on the completion: the hook also sees the acquire response,
+            # and raising there would stop a job ever being picked up.
+            if response.request.url.endswith('/complete'):
+                raise TypeError('response hook blew up')
+
+        with FakeEngine() as engine:
+            engine.queue_jobs('JOB-1')
+            client = ExternalWorkerClient(
+                engine.url, worker_id='test-worker',
+                customize_session=lambda s: s.hooks['response'].append(blow_up))
+            errors = []
+            subscription = client.subscribe(
+                't', lambda job, b: None, wait_period_seconds=0.05,
+                on_error=lambda sub, error, job: errors.append(error))
+            try:
+                self.assertTrue(wait_until(lambda: len(errors) >= 1))
+            finally:
+                subscription.unsubscribe(5)
+
+            self.assertIsInstance(errors[0], TypeError)
+            self.assertEqual(1, len(engine.accepted('complete')),
+                             'the completion did reach the engine')
+            self.assertEqual([], [r for r in engine.result_requests if r['path'].endswith('/fail')],
+                             'the job was completed, so it must not also be failed')
+
     def test_an_exception_after_a_successful_post_does_not_fail_the_job(self):
         """A result that completes the job and then raises must not be failed.
 

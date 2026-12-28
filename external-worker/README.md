@@ -181,13 +181,22 @@ Without `on_error` these problems are printed to stderr. A callback that raises 
 caught, so it cannot stop the consumer. The subscription does not retry a result
 the engine refused.
 
-It does, however, fail the job when the result will never be accepted — a 400, or
-an error raised before the request went out, such as a value that cannot be
-serialised or a callback returning something that is not a work result. Those use
-up a retry, so a job that cannot succeed is eventually given up on rather than
-coming back every time its lock expires. A 401, 403, 404 or 409 is not failed,
-since failing it would be refused for the same reason, and nor is a 5xx or a
-connection error, where the engine may have applied the result already.
+It does, however, fail the job when the result will never be accepted: a 400,
+meaning the engine read the result and refused its content, or a failure before
+anything was sent, such as a value that cannot be serialised or a callback
+returning something that is not a work result. Those use up a retry, so a job
+that cannot succeed is eventually given up on rather than coming back every time
+its lock expires.
+
+Nothing else is failed. A 401, 403, 404 or 409 would refuse the failure for the
+same reason it refused the result, and for a 5xx, a dropped connection, or an
+error raised once the request was already on its way, the engine may have applied
+the result — failing the job would then undo work that succeeded.
+
+Whether anything was sent is counted by the client rather than inferred from the
+error, because the error cannot tell you: a `customize_session` response hook
+raising `TypeError` after a job was completed looks exactly like a body that could
+not be built.
 
 ## Tests
 

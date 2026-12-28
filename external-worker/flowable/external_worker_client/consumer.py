@@ -3,8 +3,6 @@ from dataclasses import dataclass
 from threading import Event
 from typing import Callable, List, Optional, Union
 
-import requests
-
 from flowable.external_worker_client.external_worker_acquire_job_response import ExternalWorkerAcquireJobResponse
 from flowable.external_worker_client.flowable_rest_exception import FlowableRestException
 from flowable.external_worker_client.restclient import FlowableExternalWorkerRestClient
@@ -120,7 +118,10 @@ class Consumer(object):
             return
 
         # Reporting the result is separate from running the handler, because
-        # what to do about a failure depends on how it failed.
+        # what to do about a failure depends on how it failed. Note what the
+        # client had sent beforehand, so a failure can be placed on one side or
+        # the other of the request actually going out.
+        sent_before = self._rest_client.requests_sent
         try:
             if result is not None:
                 result.execute(self._rest_client)
@@ -128,7 +129,7 @@ class Consumer(object):
                 self._rest_client.complete_job(job.id)
         except Exception as e:
             self._report(e, job)
-            if _result_was_not_applied(e):
+            if _result_was_not_applied(e, sent_before, self._rest_client.requests_sent):
                 # The job is still ours and the result will fail the same way
                 # every time, so fail it rather than letting the lock expire and
                 # the same job come back for ever without ever using a retry.
@@ -171,27 +172,30 @@ class Consumer(object):
             print(e, file=sys.stderr)
 
 
-def _result_was_not_applied(error: Exception) -> bool:
+def _result_was_not_applied(error: Exception, sent_before, sent_after) -> bool:
     """Whether a failed result post is worth reporting to the engine as a failure.
 
     Only when the result definitely was not applied and the job is still ours:
 
     - a 400, meaning the engine read the result and refused its content. Sending
       it again would fail identically, so the job needs a retry used up rather
-      than the lock quietly expiring.
-    - anything raised before the request went out, such as a result that cannot
-      be serialised or a handler returning something that is not a WorkResult.
+      than the lock quietly expiring and the same job coming back for ever.
+    - a failure before anything was sent, such as a result that will not
+      serialise or a handler returning something that is not a WorkResult.
 
-    Not for 401, 403, 404 or 409, where failing the job would be refused for the
-    same reason, and not for a 5xx or a connection error, where the engine may
-    have applied the result already - failing the job would then undo work that
-    in fact succeeded.
+    Everything else is left alone. A 401, 403, 404 or 409 would refuse the
+    failure for the same reason it refused the result, and for a 5xx, a dropped
+    connection, or an error raised once the request was already on its way, the
+    engine may have applied the result - failing the job would then undo work
+    that succeeded.
+
+    Whether anything was sent is counted by the client rather than guessed from
+    the exception, which cannot tell: a response hook raising TypeError after a
+    job was completed looks exactly like a body that could not be built. When
+    the client cannot tell, assume something was sent.
     """
     if isinstance(error, FlowableRestException):
         return error.status_code == 400
-    # Anything else only counts when it is recognisably a failure to build the
-    # request: a result that will not serialise, or something that is not a work
-    # result at all. An arbitrary exception out of execute() proves nothing
-    # about whether a request went out - it may have been raised after one did.
-    return isinstance(error, (TypeError, AttributeError, ValueError)) \
-        and not isinstance(error, requests.RequestException)
+    if sent_before is None or sent_after is None:
+        return False
+    return sent_after == sent_before
