@@ -92,6 +92,12 @@ worker processes for that.
 **Your callback is called from several threads at once.** Keep its state inside the
 call, or guard anything shared.
 
+Each consumer gets its own REST client, because a `requests` Session is not
+documented as safe to share between threads. A `customize_session` hook therefore
+runs once per consumer: harmless for setting headers, but worth knowing if it
+fetches a token or mounts a stateful adapter. A single consumer builds one client,
+as before.
+
 ### Polling
 
 `wait_period_seconds` applies **only** when an acquire returned no jobs. While jobs
@@ -115,10 +121,18 @@ subscription.is_running()              # whether any consumer is still running
 is still running and may still be posting a result, so shutting the process down at
 that point would cut it off. Without a timeout it waits however long it takes.
 
-`timeout` is the budget for the whole subscription rather than for each consumer.
-Consumers stop between jobs, not part-way through one, so results are reported
-rather than abandoned. Any jobs left unprocessed in an acquired batch stay locked
-until `lock_duration` expires, after which the engine hands them to another worker.
+`timeout` is the budget for the whole subscription rather than for each consumer,
+and consumers spend it. Rather than abandoning a batch they already hold, they
+keep working through it while the budget lasts; without a timeout they finish the
+batch. Whatever is left when the budget runs out stays locked until `lock_duration`
+expires, and the engine then hands those jobs to another worker.
+
+`stop()` has no budget, so consumers finish the job they are on and return,
+leaving the rest of the batch locked. Calling `unsubscribe` after `stop` only
+waits — it does not undo the decision to stop promptly.
+
+Consumers stop between jobs, never part-way through one, so a result is always
+reported for a job that was started.
 
 An HTTP request already in flight is not cancelled, so a consumer waiting on an
 unresponsive engine only returns once the request times out. That timeout defaults
@@ -165,7 +179,15 @@ refusals risks acting a second time on work that in fact succeeded.
 
 Without `on_error` these problems are printed to stderr. A callback that raises is
 caught, so it cannot stop the consumer. The subscription does not retry a result
-the engine refused; it reports it and moves on.
+the engine refused.
+
+It does, however, fail the job when the result will never be accepted — a 400, or
+an error raised before the request went out, such as a value that cannot be
+serialised or a callback returning something that is not a work result. Those use
+up a retry, so a job that cannot succeed is eventually given up on rather than
+coming back every time its lock expires. A 401, 403, 404 or 409 is not failed,
+since failing it would be refused for the same reason, and nor is a 5xx or a
+connection error, where the engine may have applied the result already.
 
 ## Tests
 

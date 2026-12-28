@@ -71,6 +71,11 @@ class ExternalWorkerClient(object):
         While jobs keep coming back, consumers poll again straight away, so a
         backlog is worked through at full speed.
 
+        Each consumer gets its own REST client, because a requests Session is
+        not documented as safe to share between threads. A ``customize_session``
+        hook therefore runs once per consumer: harmless for setting headers, but
+        worth knowing if it fetches a token or mounts a stateful adapter.
+
         ``on_error`` is called as ``on_error(subscription, error, job)`` when
         jobs cannot be acquired or when a result cannot be reported to the
         engine. ``job`` is None for failures not tied to one job. Without it,
@@ -94,8 +99,11 @@ class ExternalWorkerClient(object):
         )
 
         event = threading.Event()
+        # The first consumer reuses the client built in __init__, so a single
+        # consumer builds exactly one and customize_session runs once, as it did
+        # before consumers had their own clients.
         consumers = [
-            Consumer(params, self._new_rest_client(), event, index=i + 1)
+            Consumer(params, self._restClient if i == 0 else self._new_rest_client(), event, index=i + 1)
             for i in range(concurrency)
         ]
         threads = [

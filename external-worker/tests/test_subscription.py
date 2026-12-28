@@ -323,3 +323,120 @@ class ResultOutcomeTest(unittest.TestCase):
                                      'a lost response must be distinguishable from a refusal')
             self.assertIsNotNone(job, 'the job is needed to check what became of it')
             self.assertEqual('JOB-1', job.id)
+
+
+class ResultFailureTest(unittest.TestCase):
+    """A result the engine will never accept has to use up a retry.
+
+    Otherwise the lock expires, the job comes back, it fails the same way, and
+    that repeats for ever without the retry count ever moving.
+    """
+
+    def _run(self, result_status=204, handler=None):
+        with FakeEngine(result_status=result_status) as engine:
+            engine.queue_jobs('JOB-1')
+            client = ExternalWorkerClient(engine.url, worker_id='test-worker')
+            errors = []
+            subscription = client.subscribe(
+                't', handler or (lambda job, b: None), wait_period_seconds=0.05,
+                on_error=lambda sub, error, job: errors.append(error))
+            try:
+                self.assertTrue(wait_until(lambda: len(errors) >= 1))
+                # give any follow-up fail post time to land
+                wait_until(lambda: any(r['path'].endswith('/fail') for r in engine.result_requests),
+                           timeout=2)
+            finally:
+                subscription.unsubscribe(5)
+            failed = [r for r in engine.result_requests if r['path'].endswith('/fail')]
+            return errors[0], failed
+
+    def test_bad_request_fails_the_job(self):
+        """A 400 means the engine read the result and refused it."""
+        error, failed = self._run(result_status=400)
+        self.assertEqual(1, len(failed), 'a 400 must use up a retry, or the job returns for ever')
+
+    def test_conflict_does_not_fail_the_job(self):
+        """A 409 means someone else holds the lock; failing it would be refused too."""
+        error, failed = self._run(result_status=409)
+        self.assertEqual([], failed)
+
+    def test_server_error_does_not_fail_the_job(self):
+        """A 5xx may have been applied; failing the job could undo real work."""
+        error, failed = self._run(result_status=500)
+        self.assertEqual([], failed)
+
+    def test_unserialisable_result_fails_the_job(self):
+        """Raised before anything was sent, so the job is still ours."""
+        def handler(job, builder):
+            return builder.success().variable_json('bad', {1, 2, 3})  # a set is not JSON
+        error, failed = self._run(handler=handler)
+        self.assertEqual(1, len(failed), 'nothing reached the engine, so the job must be failed')
+
+    def test_handler_returning_a_non_result_fails_the_job(self):
+        error, failed = self._run(handler=lambda job, b: 'not a WorkResult')
+        self.assertIsInstance(error, AttributeError)
+        self.assertEqual(1, len(failed))
+
+
+class DrainOnShutdownTest(unittest.TestCase):
+    """unsubscribe spends its timeout finishing the batch rather than stranding it."""
+
+    def _consume_batch(self, stopper, batch=6, handler_seconds=0.1):
+        with FakeEngine() as engine:
+            engine.queue_jobs(*['JOB-%d' % i for i in range(batch)], batch=True)
+            client = ExternalWorkerClient(engine.url, worker_id='test-worker')
+            started = threading.Event()
+
+            def handler(job, builder):
+                started.set()
+                time.sleep(handler_seconds)
+                return None
+
+            subscription = client.subscribe(
+                't', handler, wait_period_seconds=30, number_of_tasks=batch)
+            self.assertTrue(started.wait(5))
+            stopper(subscription)
+            subscription.unsubscribe(10)
+            return len(engine.completed_job_ids()), batch
+
+    def test_unsubscribe_finishes_the_batch_when_given_time(self):
+        done, batch = self._consume_batch(lambda sub: None)
+        self.assertEqual(batch, done, 'jobs were stranded despite a generous timeout')
+
+    def test_unsubscribe_without_a_timeout_finishes_the_batch(self):
+        with FakeEngine() as engine:
+            engine.queue_jobs(*['JOB-%d' % i for i in range(5)], batch=True)
+            client = ExternalWorkerClient(engine.url, worker_id='test-worker')
+            started = threading.Event()
+
+            def handler(job, builder):
+                started.set()
+                time.sleep(0.05)
+                return None
+
+            subscription = client.subscribe('t', handler, wait_period_seconds=30, number_of_tasks=5)
+            self.assertTrue(started.wait(5))
+            self.assertTrue(subscription.unsubscribe())
+            self.assertEqual(5, len(engine.completed_job_ids()))
+
+    def test_stop_does_not_drain_the_batch(self):
+        """stop() has no budget, so it stops at the next job boundary."""
+        done, batch = self._consume_batch(lambda sub: sub.stop(), batch=8, handler_seconds=0.2)
+        self.assertLess(done, batch, 'stop() should not work through the whole batch')
+
+
+class CustomizeSessionTest(unittest.TestCase):
+
+    def _hook_calls(self, concurrency):
+        calls = []
+        with FakeEngine() as engine:
+            client = ExternalWorkerClient(engine.url, worker_id='w',
+                                          customize_session=lambda s: calls.append(1))
+            subscription = client.subscribe('t', lambda j, b: None,
+                                            wait_period_seconds=0.05, concurrency=concurrency)
+            subscription.unsubscribe(5)
+        return len(calls)
+
+    def test_hook_runs_once_per_consumer(self):
+        self.assertEqual(1, self._hook_calls(1), 'a single consumer must not build two clients')
+        self.assertEqual(4, self._hook_calls(4))

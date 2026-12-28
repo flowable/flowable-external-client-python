@@ -3,7 +3,10 @@ from dataclasses import dataclass
 from threading import Event
 from typing import Callable, List, Optional, Union
 
+import requests
+
 from flowable.external_worker_client.external_worker_acquire_job_response import ExternalWorkerAcquireJobResponse
+from flowable.external_worker_client.flowable_rest_exception import FlowableRestException
 from flowable.external_worker_client.restclient import FlowableExternalWorkerRestClient
 from flowable.external_worker_client.worker_result import WorkResult
 from flowable.external_worker_client.worker_result_builder import WorkerResultBuilder
@@ -75,10 +78,12 @@ class Consumer(object):
                 continue
 
             for job in jobs:
-                # Stop between jobs rather than mid-job. Jobs left in this batch
-                # stay locked until their lock expires, after which the engine
-                # hands them to another worker.
-                if self._event.is_set():
+                # Stop between jobs rather than mid-job, but keep working
+                # through a batch already in hand while unsubscribe is still
+                # prepared to wait. Anything not reached stays locked until its
+                # lock expires, after which the engine hands it to another
+                # worker, so draining here avoids stranding where it can.
+                if self._event.is_set() and not self._may_keep_draining():
                     return
                 self._process(job)
 
@@ -114,9 +119,8 @@ class Consumer(object):
             self._fail_job(job, e)
             return
 
-        # Reporting the result is separate from running the handler: if the
-        # engine refuses the result there is no point telling it the job failed,
-        # and doing so would fail in the same way.
+        # Reporting the result is separate from running the handler, because
+        # what to do about a failure depends on how it failed.
         try:
             if result is not None:
                 result.execute(self._rest_client)
@@ -124,12 +128,22 @@ class Consumer(object):
                 self._rest_client.complete_job(job.id)
         except Exception as e:
             self._report(e, job)
+            if _result_was_not_applied(e):
+                # The job is still ours and the result will fail the same way
+                # every time, so fail it rather than letting the lock expire and
+                # the same job come back for ever without ever using a retry.
+                self._fail_job(job, e)
 
     def _fail_job(self, job: ExternalWorkerAcquireJobResponse, error: Exception) -> None:
         try:
             self._rest_client.fail_job(job.id, error.__str__())
         except Exception as e:
             self._report(e, job)
+
+    def _may_keep_draining(self) -> bool:
+        """Whether a stopping consumer may still start the next job in its batch."""
+        subscription = self._subscription
+        return subscription is not None and subscription._drain_budget_remains()
 
     def _idle(self) -> bool:
         """Wait for the polling interval. False if asked to stop while waiting.
@@ -155,3 +169,26 @@ class Consumer(object):
             # A failing error handler must not take the consumer down with it.
             print('The on_error handler raised an exception', file=sys.stderr)
             print(e, file=sys.stderr)
+
+
+def _result_was_not_applied(error: Exception) -> bool:
+    """Whether a failed result post is worth reporting to the engine as a failure.
+
+    Only when the result definitely was not applied and the job is still ours:
+
+    - a 400, meaning the engine read the result and refused its content. Sending
+      it again would fail identically, so the job needs a retry used up rather
+      than the lock quietly expiring.
+    - anything raised before the request went out, such as a result that cannot
+      be serialised or a handler returning something that is not a WorkResult.
+
+    Not for 401, 403, 404 or 409, where failing the job would be refused for the
+    same reason, and not for a 5xx or a connection error, where the engine may
+    have applied the result already - failing the job would then undo work that
+    in fact succeeded.
+    """
+    if isinstance(error, FlowableRestException):
+        return error.status_code == 400
+    if isinstance(error, requests.RequestException):
+        return False
+    return True
