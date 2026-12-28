@@ -27,7 +27,20 @@ class ExternalWorkerClient(object):
         self._auth = auth
         self._customize_session = customize_session
         self._timeout = timeout
-        self._restClient = self._new_rest_client()
+        self._lazy_rest_client = None
+
+    @property
+    def _restClient(self) -> FlowableExternalWorkerRestClient:
+        """A client for this object's own use, built on first use.
+
+        Consumers never share it: each builds its own, because a requests
+        Session is not documented as safe to use from several threads. Building
+        it lazily keeps a subscription that never touches this from running
+        customize_session an extra time.
+        """
+        if self._lazy_rest_client is None:
+            self._lazy_rest_client = self._new_rest_client()
+        return self._lazy_rest_client
 
     def _new_rest_client(self) -> FlowableExternalWorkerRestClient:
         """Build a REST client for one consumer.
@@ -99,11 +112,10 @@ class ExternalWorkerClient(object):
         )
 
         event = threading.Event()
-        # The first consumer reuses the client built in __init__, so a single
-        # consumer builds exactly one and customize_session runs once, as it did
-        # before consumers had their own clients.
+        # A client each: sharing one Session between threads is what this
+        # avoids, and sharing the client's own would leak across subscriptions.
         consumers = [
-            Consumer(params, self._restClient if i == 0 else self._new_rest_client(), event, index=i + 1)
+            Consumer(params, self._new_rest_client(), event, index=i + 1)
             for i in range(concurrency)
         ]
         threads = [

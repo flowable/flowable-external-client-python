@@ -332,8 +332,9 @@ class ResultFailureTest(unittest.TestCase):
     that repeats for ever without the retry count ever moving.
     """
 
-    def _run(self, result_status=204, handler=None):
-        with FakeEngine(result_status=result_status) as engine:
+    def _run(self, result_status=204, handler=None, status_by_operation=None):
+        with FakeEngine(result_status=result_status,
+                        status_by_operation=status_by_operation) as engine:
             engine.queue_jobs('JOB-1')
             client = ExternalWorkerClient(engine.url, worker_id='test-worker')
             errors = []
@@ -347,35 +348,59 @@ class ResultFailureTest(unittest.TestCase):
                            timeout=2)
             finally:
                 subscription.unsubscribe(5)
-            failed = [r for r in engine.result_requests if r['path'].endswith('/fail')]
-            return errors[0], failed
+            return errors[0], engine
 
     def test_bad_request_fails_the_job(self):
-        """A 400 means the engine read the result and refused it."""
-        error, failed = self._run(result_status=400)
-        self.assertEqual(1, len(failed), 'a 400 must use up a retry, or the job returns for ever')
+        """A 400 means the engine read the result and refused it.
+
+        The engine accepts the failure that follows, which is what uses up a
+        retry; a refused failure would leave the job coming back for ever.
+        """
+        error, engine = self._run(status_by_operation={'complete': 400, 'fail': 204})
+        self.assertEqual(1, len(engine.accepted('fail')),
+                         'the failure must be accepted, or no retry is used up')
 
     def test_conflict_does_not_fail_the_job(self):
         """A 409 means someone else holds the lock; failing it would be refused too."""
-        error, failed = self._run(result_status=409)
-        self.assertEqual([], failed)
+        error, engine = self._run(status_by_operation={'complete': 409, 'fail': 204})
+        self.assertEqual([], [r for r in engine.result_requests if r['path'].endswith('/fail')],
+                         'no failure should even be attempted')
 
     def test_server_error_does_not_fail_the_job(self):
         """A 5xx may have been applied; failing the job could undo real work."""
-        error, failed = self._run(result_status=500)
-        self.assertEqual([], failed)
+        error, engine = self._run(status_by_operation={'complete': 500, 'fail': 204})
+        self.assertEqual([], [r for r in engine.result_requests if r['path'].endswith('/fail')],
+                         'no failure should even be attempted')
 
     def test_unserialisable_result_fails_the_job(self):
         """Raised before anything was sent, so the job is still ours."""
         def handler(job, builder):
             return builder.success().variable_json('bad', {1, 2, 3})  # a set is not JSON
-        error, failed = self._run(handler=handler)
-        self.assertEqual(1, len(failed), 'nothing reached the engine, so the job must be failed')
+        error, engine = self._run(handler=handler)
+        self.assertEqual(1, len(engine.accepted('fail')),
+                         'nothing reached the engine, so the job must be failed')
 
     def test_handler_returning_a_non_result_fails_the_job(self):
-        error, failed = self._run(handler=lambda job, b: 'not a WorkResult')
+        error, engine = self._run(handler=lambda job, b: 'not a WorkResult')
         self.assertIsInstance(error, AttributeError)
-        self.assertEqual(1, len(failed))
+        self.assertEqual(1, len(engine.accepted('fail')))
+
+    def test_an_exception_after_a_successful_post_does_not_fail_the_job(self):
+        """A result that completes the job and then raises must not be failed.
+
+        The exception type alone does not say whether a request went out, so
+        only recognisable failures to build one count.
+        """
+        class CompletesThenRaises:
+            def execute(self, rest_client):
+                rest_client.complete_job('JOB-1')
+                raise RuntimeError('something after the post')
+
+        error, engine = self._run(handler=lambda job, b: CompletesThenRaises())
+        self.assertIsInstance(error, RuntimeError)
+        self.assertEqual(1, len(engine.accepted('complete')))
+        self.assertEqual([], [r for r in engine.result_requests if r['path'].endswith('/fail')],
+                         'the job was completed, so it must not also be failed')
 
 
 class DrainOnShutdownTest(unittest.TestCase):
@@ -418,6 +443,35 @@ class DrainOnShutdownTest(unittest.TestCase):
             self.assertTrue(started.wait(5))
             self.assertTrue(subscription.unsubscribe())
             self.assertEqual(5, len(engine.completed_job_ids()))
+
+    def test_stop_cancels_a_drain_already_under_way(self):
+        """Something that stops a draining worker is a reason to put the batch down.
+
+        unsubscribe hands out a drain budget; a stop afterwards - typically from
+        on_error, because the engine has stopped accepting anything - has to take
+        it back rather than find the event already set and do nothing.
+        """
+        with FakeEngine() as engine:
+            engine.queue_jobs(*['JOB-%d' % i for i in range(8)], batch=True)
+            client = ExternalWorkerClient(engine.url, worker_id='test-worker')
+            started = threading.Event()
+            subscription = {}
+
+            def handler(job, builder):
+                started.set()
+                time.sleep(0.2)
+                if subscription:
+                    subscription['sub'].stop()
+                return None
+
+            sub = client.subscribe('t', handler, wait_period_seconds=30, number_of_tasks=8)
+            subscription['sub'] = sub
+            self.assertTrue(started.wait(5))
+
+            # A generous budget, then a stop from inside the callback.
+            sub.unsubscribe(20)
+            self.assertLess(len(engine.completed_job_ids()), 8,
+                            'stop() did not take back the drain budget')
 
     def test_stop_does_not_drain_the_batch(self):
         """stop() has no budget, so it stops at the next job boundary."""

@@ -10,6 +10,8 @@ import threading
 import time
 import unittest
 
+import requests
+
 from flowable.external_worker_client import ExternalWorkerClient, FlowableRestException
 from tests.live_helpers import (
     AUTH,
@@ -200,6 +202,46 @@ class LiveTest(unittest.TestCase):
         self.assertIn(error.status_code, (401, 403))
         self.assertIsNone(job)
         print('\nbad credentials reported as: %s' % error)
+
+    def test_a_result_the_engine_refuses_uses_up_a_retry(self):
+        """The whole point of failing on a 400: the job must not come back for ever.
+
+        A callback that sends an unusable variable is refused with a 400 every
+        time, so unless the client fails the job its lock simply expires and the
+        same job returns with its retries untouched.
+        """
+        pid = self._start('externalWorkerDemo')[0]
+        handled = threading.Event()
+        errors = []
+
+        def handler(job, builder):
+            if job.process_instance_id != pid:
+                return builder.success()
+            handled.set()
+            # 'integer' with a non-numeric value: the engine cannot convert it.
+            return builder.success().variable_int('bad', 'not-a-number')
+
+        subscription = self.client.subscribe(
+            TOPIC, handler, wait_period_seconds=1, lock_duration='PT5M',
+            on_error=lambda sub, error, job: errors.append(error))
+        try:
+            self.assertTrue(handled.wait(60))
+            self.assertTrue(wait_until(lambda: len(errors) >= 1, timeout=30))
+        finally:
+            subscription.unsubscribe(30)
+
+        self.assertIsInstance(errors[0], FlowableRestException)
+        self.assertEqual(400, errors[0].status_code)
+
+        # The job should have been failed, which both releases the lock and
+        # spends a retry, so a job that can never succeed is eventually given up.
+        job = requests.get(BASE_URL + '/external-job-api/jobs',
+                           params={'processInstanceId': pid}, auth=AUTH, timeout=30).json()
+        data = job.get('data') or []
+        self.assertTrue(data, 'the job disappeared')
+        self.assertLess(data[0]['retries'], 3, 'the refused result did not use up a retry')
+        self.assertIsNone(data[0].get('lockOwner'), 'the job should no longer be locked')
+        print('\n refused result -> retries now %s, lock released' % data[0]['retries'])
 
     def test_rpaframework_subscribe_shape_still_works(self):
         """The call rpaframework makes: two positional arguments, nothing else."""

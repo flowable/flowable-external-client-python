@@ -12,6 +12,9 @@ class ExternalWorkerSubscription(object):
         self.event = event
         # How long consumers may keep working through an already-acquired batch
         # after being asked to stop. None means stop at the next job boundary.
+        # Guarded because stop and unsubscribe can both change it, from any
+        # thread, including a consumer's own inside an on_error handler.
+        self._lock = threading.Lock()
         self._drain_until = None
 
     @property
@@ -33,12 +36,19 @@ class ExternalWorkerSubscription(object):
         Use this rather than ``unsubscribe`` when stopping from inside an
         ``on_error`` callback: that callback runs on a consumer thread, and
         joining the thread you are running on raises RuntimeError.
+
+        It also cancels any draining already under way. Something that makes a
+        caller stop mid-drain, such as the engine refusing to talk to it, is a
+        reason to put the batch down rather than keep working through it.
         """
-        self.event.set()
+        with self._lock:
+            self._drain_until = None
+            self.event.set()
 
     def _drain_budget_remains(self) -> bool:
         """Whether a stopping consumer may still start the next job in its batch."""
-        until = self._drain_until
+        with self._lock:
+            until = self._drain_until
         if until is None:
             return False
         return time.monotonic() < until
@@ -72,9 +82,10 @@ class ExternalWorkerSubscription(object):
         # Not if they have already been told to stop: stop() means stop at the
         # next job, and waiting for them afterwards should not quietly turn that
         # into working through the rest of the batch.
-        if not self.event.is_set():
-            self._drain_until = math.inf if timeout is None else time.monotonic() + timeout
-        self.event.set()
+        with self._lock:
+            if not self.event.is_set():
+                self._drain_until = math.inf if timeout is None else time.monotonic() + timeout
+            self.event.set()
 
         if timeout is None:
             for thread in self.threads:

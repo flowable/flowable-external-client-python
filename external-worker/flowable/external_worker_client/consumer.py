@@ -189,6 +189,9 @@ def _result_was_not_applied(error: Exception) -> bool:
     """
     if isinstance(error, FlowableRestException):
         return error.status_code == 400
-    if isinstance(error, requests.RequestException):
-        return False
-    return True
+    # Anything else only counts when it is recognisably a failure to build the
+    # request: a result that will not serialise, or something that is not a work
+    # result at all. An arbitrary exception out of execute() proves nothing
+    # about whether a request went out - it may have been raised after one did.
+    return isinstance(error, (TypeError, AttributeError, ValueError)) \
+        and not isinstance(error, requests.RequestException)

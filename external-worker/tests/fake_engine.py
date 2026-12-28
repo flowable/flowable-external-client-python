@@ -34,9 +34,12 @@ class FakeEngine(object):
     """Serves queued batches of jobs and records what was sent back."""
 
     def __init__(self, acquire_status: int = 200, result_status: int = 204,
-                 drop_result_response: bool = False):
+                 drop_result_response: bool = False, status_by_operation: dict = None):
         self.acquire_status = acquire_status
         self.result_status = result_status
+        # Per-operation overrides, e.g. {'complete': 400, 'fail': 204}, so a test
+        # can refuse a completion while still accepting the failure that follows.
+        self.status_by_operation = status_by_operation or {}
         # Accept the result but close the connection without answering, so the
         # client cannot tell whether the engine applied it.
         self.drop_result_response = drop_result_response
@@ -85,11 +88,12 @@ class FakeEngine(object):
         return 200, batch
 
     def _on_result(self, path, body):
+        operation = path.rsplit('/', 1)[-1]
         with self._lock:
-            self.result_requests.append({'path': path, 'body': body})
+            status = self.status_by_operation.get(operation, self.result_status)
+            self.result_requests.append({'path': path, 'body': body, 'status': status})
             if self.drop_result_response:
                 return None, None
-            status = self.result_status
         return status, None if status == 204 else {'message': 'refused'}
 
     @staticmethod
@@ -112,6 +116,12 @@ class FakeEngine(object):
                 self._queued.append([self._job(job_id) for job_id in job_ids])
             else:
                 self._queued.extend([[self._job(job_id)] for job_id in job_ids])
+
+    def accepted(self, operation: str):
+        """Requests for one operation that the engine answered successfully."""
+        with self._lock:
+            return [r for r in self.result_requests
+                    if r['path'].endswith('/' + operation) and r['status'] == 204]
 
     def completed_job_ids(self):
         with self._lock:
