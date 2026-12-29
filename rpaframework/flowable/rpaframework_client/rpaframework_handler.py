@@ -1,7 +1,6 @@
 import ast
 import json
 import os
-import shlex
 import tempfile
 
 from flowable.external_worker_client import ExternalWorkerAcquireJobResponse, WorkerResultBuilder
@@ -16,7 +15,9 @@ def extract_action_and_parameters(job):
             action = variable.value
         else:
             if variable.value is not None:
-                params.append('--' + shlex.quote(variable.name) + '=' + shlex.quote(variable.value.__str__()))
+                # No shell quoting here: call_python_module passes an argument
+                # list to subprocess, so quotes would become part of the value.
+                params.append('--' + variable.name + '=' + variable.value.__str__())
     return action, params
 
 
@@ -56,16 +57,16 @@ def add_variables_to_result(work_result, json_result):
             value = json_result[key]
             if isinstance(value, str):
                 work_result.variable_string(key, value)
+            elif isinstance(value, bool):
+                # Before int: bool is a subclass of int, so the integer branch
+                # would otherwise claim True and False.
+                work_result.variable_boolean(key, value)
             elif isinstance(value, int):
                 work_result.variable_int(key, value)
             elif isinstance(value, float):
                 work_result.variable_float(key, value)
-            elif isinstance(value, bool):
-                work_result.variable_boolean(key, value)
-            elif isinstance(value, object):
-                work_result.variable_json(key, value)
             else:
-                work_result.variable_string(key, str(value))
+                work_result.variable_json(key, value)
     else:
         work_result.variable_json('result', json_result)
     return work_result
@@ -89,9 +90,17 @@ class RobocorpActionHandler:
             print('---> Job execution failed for "' + job.id + '". Output saved to ' + output_dir)
             return worker_result_builder.failure().error_message('failed with status code ' + str(results.returncode)).error_details(results.stderr + results.stdout)
         result = extract_result(results.stdout)
-        print('---> Job execution done for "' + job.id + '" with result ' + result + '". Output saved to ' + output_dir, robocorp_args)
         work_result = worker_result_builder.success()
-        json_result = ast.literal_eval(result)
+
+        # An action can succeed without returning anything, in which case there
+        # are simply no variables to send back. Formatting or parsing the
+        # missing result would raise and turn a successful run into a failed job.
+        if result is None:
+            print('---> Job execution done for "' + job.id + '" with no result. Output saved to ' + output_dir, robocorp_args)
+            return work_result
+
+        print('---> Job execution done for "' + job.id + '" with result ' + str(result) + '. Output saved to ' + output_dir, robocorp_args)
+        json_result = ast.literal_eval(result) if isinstance(result, str) else result
         return add_variables_to_result(work_result, json_result)
 
 

@@ -1,7 +1,9 @@
 name: Publish Package to Test PyPi
 
 on:
-  create:
+  # The create event has no ref-type filter, so a "tags" filter here is ignored
+  # and this ran on every new branch. Only tag pushes should publish.
+  push:
     tags:
       - 'v*'
 
@@ -13,10 +15,10 @@ jobs:
       id-token: write
     steps:
       - uses: actions/checkout@v4
-      - name: Set up Python 3.12.0
+      - name: Set up Python 3.12
         uses: actions/setup-python@v4
         with:
-          python-version: 3.12.0
+          python-version: "3.12"
       - name: Display Python version
         run: python -c "import sys; print(sys.version)"
       - run: pip install virtualenv
@@ -41,10 +43,10 @@ jobs:
       id-token: write
     steps:
       - uses: actions/checkout@v4
-      - name: Set up Python 3.12.0
+      - name: Set up Python 3.12
         uses: actions/setup-python@v4
         with:
-          python-version: 3.12.0
+          python-version: "3.12"
       - name: Display Python version
         run: python -c "import sys; print(sys.version)"
       - run: pip install virtualenv
